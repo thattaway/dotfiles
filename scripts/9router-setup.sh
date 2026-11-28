@@ -15,7 +15,8 @@ set -euo pipefail
 
 NINEROUTER_URL="${NINEROUTER_URL:-http://172.16.10.145:20128}"
 NINEROUTER_PORT="${NINEROUTER_PORT:-20128}"
-KEYS_FILE="$HOME/.config/9router/keys.env"
+KEY_DIR="$HOME/.config/9router/keys"     # one file per combo; the tools read these
+KEYS_FILE="$HOME/.config/9router/keys.env"  # the same keys as shell variables
 
 # combo name and the context window (tokens) pyharness compacts against;
 # keep this in step with the combos created in the 9Router dashboard
@@ -86,8 +87,9 @@ EOF
 }
 
 ask_keys() {
-  mkdir -p "$(dirname "$KEYS_FILE")"
-  chmod 700 "$(dirname "$KEYS_FILE")"
+  umask 077
+  mkdir -p "$KEY_DIR"
+  chmod 700 "$(dirname "$KEY_DIR")" "$KEY_DIR"
   # shellcheck disable=SC1090
   [ -f "$KEYS_FILE" ] && . "$KEYS_FILE"
   say "Enter the API key for each combo (input is hidden; press Enter to keep the saved one)"
@@ -102,11 +104,13 @@ ask_keys() {
     echo
     value="${value:-${!var:-}}"
     [ -n "$value" ] || die "no key for $combo"
+    printf '%s' "$value" > "$KEY_DIR/$combo"
+    chmod 600 "$KEY_DIR/$combo"
     printf "export %s='%s'\n" "$var" "$value" >> "$tmp"
     export "$var=$value"
   done
   mv "$tmp" "$KEYS_FILE"
-  echo "  saved to $KEYS_FILE (readable only by you)"
+  echo "  saved to $KEY_DIR/ (readable only by you)"
 }
 
 load_keys_from_shell() {
@@ -120,12 +124,11 @@ load_keys_from_shell() {
 
 test_keys() {
   say "Testing each key against its combo"
-  local combo var code failed=0
+  local combo code failed=0
   for combo in "${COMBOS[@]}"; do
-    var="$(key_var "$combo")"
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
       "$NINEROUTER_URL/v1/chat/completions" \
-      -H "Authorization: Bearer ${!var}" -H 'Content-Type: application/json' \
+      -H "Authorization: Bearer $(cat "$KEY_DIR/$combo")" -H 'Content-Type: application/json' \
       -d "{\"model\":\"$combo\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":5}")" || code=000
     if [ "$code" = 200 ]; then
       echo "  $combo: ok"
@@ -159,9 +162,6 @@ def load(path):
         return json.loads(path.read_text())
     return {}
 
-def key_var(combo):
-    return "NINEROUTER_KEY_" + combo.upper().replace("-", "_")
-
 ph_path = home / ".pyharness" / "models.json"
 oc_path = home / ".config" / "opencode" / "opencode.json"
 ph, oc = load(ph_path), load(oc_path)
@@ -169,15 +169,17 @@ oc.setdefault("$schema", "https://opencode.ai/" + "config.json")
 ph_providers = ph.setdefault("providers", {})
 oc_providers = oc.setdefault("provider", {})
 
+# both tools read the key from its file, so they work however they are
+# started (a launcher has no shell variables)
 for combo, ctx in combos.items():
-    var = key_var(combo)
+    key_file = "~/.config/9router/keys/" + combo
     ph_providers["9router-" + combo] = {
-        "baseUrl": base, "apiKey": var, "api": "openai-completions",
+        "baseUrl": base, "apiKey": "!cat " + key_file, "api": "openai-completions",
         "models": [{"id": combo, "name": "9router " + combo, "contextWindow": ctx}],
     }
     oc_providers["9router-" + combo] = {
         "npm": "@ai-sdk/openai-compatible", "name": "9Router " + combo,
-        "options": {"baseURL": base, "apiKey": "{env:" + var + "}"},
+        "options": {"baseURL": base, "apiKey": "{file:" + key_file + "}"},
         "models": {combo: {"name": combo, "limit": {"context": ctx, "output": 64000}}},
     }
 
@@ -185,6 +187,20 @@ ph_path.write_text(json.dumps(ph, indent=2) + "\n")
 oc_path.write_text(json.dumps(oc, indent=2) + "\n")
 print(f"  updated {ph_path} (backup: {ph_path.name}.bak)")
 print(f"  updated {oc_path} (backup: {oc_path.name}.bak)")
+
+# OpenCode ignores auth.json keys for these custom providers; drop any an
+# earlier version stored there and keep everything else
+data_home = pathlib.Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
+auth_path = data_home / "opencode" / "auth.json"
+if auth_path.exists():
+    auth = json.loads(auth_path.read_text() or "{}")
+    stale = [k for k in auth if k.startswith("9router-")]
+    if stale:
+        for k in stale:
+            del auth[k]
+        auth_path.write_text(json.dumps(auth, indent=2) + "\n")
+        os.chmod(auth_path, 0o600)
+        print(f"  removed {len(stale)} old 9router entries from {auth_path}")
 EOF
 }
 
@@ -199,10 +215,10 @@ client() {
   say "Done"
   cat <<EOF
 
-Restart the tools so they pick up the keys and models:
+Restart the tools so they pick up the models:
   pyharness:  pkill -x pyharness; then start pyharness and choose a combo with /model
   OpenCode:   quit and start it again; choose "9Router code" (etc.) with /models
-New terminals load the keys automatically; in this one run: . "$KEYS_FILE"
+The keys are also shell variables (NINEROUTER_KEY_*) in new terminals.
 EOF
 }
 
