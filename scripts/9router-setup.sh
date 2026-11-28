@@ -11,13 +11,10 @@
 #   NINEROUTER_URL     9Router address        (default http://172.16.10.145:20128)
 #   NINEROUTER_PORT    port for `server`      (default 20128)
 #   NINEROUTER_USER    service user, `server` (default thattaway if it exists, else root)
-#   LLAMA_SWAP_URL     llama-swap address     (default http://172.16.10.40:8034/v1,
-#                                              set to "" to skip it)
 set -euo pipefail
 
 NINEROUTER_URL="${NINEROUTER_URL:-http://172.16.10.145:20128}"
 NINEROUTER_PORT="${NINEROUTER_PORT:-20128}"
-LLAMA_SWAP_URL="${LLAMA_SWAP_URL-http://172.16.10.40:8034/v1}"
 KEYS_FILE="$HOME/.config/9router/keys.env"
 
 # combo name and the context window (tokens) pyharness compacts against;
@@ -148,13 +145,11 @@ write_configs() {
     combos_json+="\"$combo\": ${CONTEXT[$combo]},"
   done
   combos_json="${combos_json%,}}"
-  COMBOS_JSON="$combos_json" NINEROUTER_URL="$NINEROUTER_URL" LLAMA_SWAP_URL="$LLAMA_SWAP_URL" \
-    python3 - <<'EOF'
-import json, os, pathlib, shutil, urllib.request
+  COMBOS_JSON="$combos_json" NINEROUTER_URL="$NINEROUTER_URL" python3 - <<'EOF'
+import json, os, pathlib, shutil
 
 base = os.environ["NINEROUTER_URL"].rstrip("/") + "/v1"
 combos = json.loads(os.environ["COMBOS_JSON"])
-llama_swap = os.environ.get("LLAMA_SWAP_URL", "").rstrip("/")
 home = pathlib.Path.home()
 
 def load(path):
@@ -186,24 +181,6 @@ for combo, ctx in combos.items():
         "models": {combo: {"name": combo, "limit": {"context": ctx, "output": 64000}}},
     }
 
-if llama_swap:
-    try:
-        with urllib.request.urlopen(llama_swap + "/models", timeout=10) as reply:
-            ids = [m["id"] for m in json.load(reply)["data"]]
-    except Exception as error:
-        print(f"  llama-swap at {llama_swap} not reachable ({error}); skipped")
-    else:
-        ph_providers["llama-swap"] = {
-            "baseUrl": llama_swap, "apiKey": "none", "api": "openai-completions",
-            "models": [{"id": i, "name": i} for i in ids],
-        }
-        oc_providers["llama-swap"] = {
-            "npm": "@ai-sdk/openai-compatible", "name": "llama-swap",
-            "options": {"baseURL": llama_swap, "apiKey": "none"},
-            "models": {i: {"name": i} for i in ids},
-        }
-        print(f"  llama-swap: {len(ids)} models")
-
 ph_path.write_text(json.dumps(ph, indent=2) + "\n")
 oc_path.write_text(json.dumps(oc, indent=2) + "\n")
 print(f"  updated {ph_path} (backup: {ph_path.name}.bak)")
@@ -232,5 +209,5 @@ EOF
 case "${1:-}" in
   server) server ;;
   client) client ;;
-  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 1 ;;
 esac
